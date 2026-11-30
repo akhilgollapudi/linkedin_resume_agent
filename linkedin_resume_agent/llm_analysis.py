@@ -4,6 +4,19 @@ import re
 from .matcher import role_description, tokens
 
 
+def _llm_error_message(exc):
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        error = body.get("error", body)
+        if isinstance(error, dict):
+            metadata = error.get("metadata")
+            if isinstance(metadata, dict) and metadata.get("raw"):
+                return str(metadata["raw"])
+            if error.get("message"):
+                return str(error["message"])
+    return str(exc)
+
+
 def _create_completion_with_json_retry(client, **request):
     for attempt in range(2):
         try:
@@ -22,14 +35,7 @@ def _create_completion_with_json_retry(client, **request):
 
 
 def _llm_settings():
-            provider = (os.getenv("LLM_PROVIDER") or "openrouter").strip().lower()
-            if provider == "openrouter":
-                return (
-                    provider,
-                    os.getenv("OPENROUTER_API_KEY"),
-                    "https://openrouter.ai/api/v1",
-                    os.getenv("OPENROUTER_MODEL", "openrouter/free"),
-                )
+            provider = (os.getenv("LLM_PROVIDER") or "gemini").strip().lower()
             if provider == "groq":
                 return (
                     provider,
@@ -37,13 +43,25 @@ def _llm_settings():
                     "https://api.groq.com/openai/v1",
                     os.getenv("GROQ_MODEL", "openai/gpt-oss-20b"),
                 )
+            if provider == "gemini":
+                return (
+                    provider,
+                    os.getenv("GEMINI_API_KEY"),
+                    "https://generativelanguage.googleapis.com/v1beta/openai/",
+                    os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+                )
             raise ValueError(f"Unsupported LLM_PROVIDER: {provider}")
 
 
 def _llm_client(api_key, base_url):
             from openai import OpenAI
 
-            return OpenAI(api_key=api_key, base_url=base_url, max_retries=0)
+            return OpenAI(
+                api_key=api_key,
+                base_url=base_url,
+                max_retries=0,
+                timeout=90,
+            )
 
 
 def _reasoning_options(provider, model):
@@ -51,6 +69,8 @@ def _reasoning_options(provider, model):
                 "openai/gpt-oss-20b",
                 "openai/gpt-oss-120b",
             }:
+                return {"reasoning_effort": "low"}
+            if provider == "gemini":
                 return {"reasoning_effort": "low"}
             return {}
 
@@ -108,6 +128,10 @@ OUTPUT REQUIREMENTS:
   not generic seniority claims or repeated keywords.
 - Translate directly relevant and transferable experience into the job
   description's terminology when the source facts support that connection.
+- Prefer exact JD wording for supported skills and responsibilities, including
+  standard acronyms such as AI, ML, and RAG; expand acronyms naturally when useful.
+- Prioritize repeated core requirements when the resume evidence supports them,
+  rather than spending limited space on generic claims.
 - Preserve the strongest role-relevant skills and keywords already stated in the
   master summary and evidence; do not discard supported context just to rephrase.
 - Include relevant skills and experience naturally; do not stuff keywords.
@@ -140,7 +164,10 @@ SKILLS:
             "temperature": 0.1,
             **_reasoning_options(provider, model),
         }
-        response = _create_completion_with_json_retry(client, **completion_options)
+        response = _create_completion_with_json_retry(
+            client,
+            **completion_options,
+        )
         choice = response.choices[0]
         content = (choice.message.content or "").strip()
         if not content:
@@ -169,14 +196,15 @@ SKILLS:
         candidate_numbers = set(re.findall(r"\d+(?:\.\d+)?", candidate))
         if not candidate_numbers.issubset(source_numbers):
             raise ValueError("LLM summary introduced a numeric claim not present in the resume")
-        return {"summary": candidate, "used": True, "model": model,
+        return {"summary": candidate, "used": True, "model": getattr(response, "model", None) or model,
                 "reason": "LLM-generated summary; factual review required"}
     except Exception as exc:
         return {
             "summary": evidence_summary,
             "used": False,
             "reason": (
-                f"LLM fallback: {type(exc).__name__}: {exc}; "
+                f"LLM fallback: {type(exc).__name__}: "
+                f"{_llm_error_message(exc)}; "
                 "selected role-relevant resume evidence"
             ),
         }
@@ -228,6 +256,7 @@ def tailor_experience_with_llm(job, resume):
             for index in range(0, len(bullets), batch_size)
         ]
         request_count = 0
+        models_used = set()
 
         def rewrite_batch(batch):
             nonlocal request_count
@@ -245,9 +274,10 @@ Return exactly one item for every supplied source_id in this batch, with no
 duplicates. Order these bullets by relevance to the job, preserving each
 source_id so the application can keep every bullet under its original
 role/project. Rewrite bullets to foreground the specific responsibilities and
-qualifications from the JD that the source facts substantiate. Prefer precise
-role-specific language over generic wording, and use transferable experience
-when it is genuinely supported by the source. Preserve each bullet's factual
+qualifications from the JD that the source facts substantiate. Reuse exact JD
+keywords and standard acronyms only when the supplied source bullet supports
+them. Prefer precise role-specific language over generic wording, and use
+transferable experience when it is genuinely supported by the source. Preserve each bullet's factual
 meaning, scope, technologies, ownership, dates, and outcomes. Never claim that
 the candidate performed a responsibility solely because it appears in the JD.
 Do not invent missing details. Preserve numeric claims exactly.
@@ -284,6 +314,7 @@ SOURCE EXPERIENCE BULLETS:
                 raise
 
             choice = response.choices[0]
+            models_used.add(getattr(response, "model", None) or model)
             content = (choice.message.content or "").strip()
             if not content:
                 raise ValueError(
@@ -341,7 +372,8 @@ SOURCE EXPERIENCE BULLETS:
             work_item["highlights"] = ordered_highlights[index]
         return tailored, {
             "used": True,
-            "model": model,
+            "model": next(iter(models_used)) if len(models_used) == 1 else model,
+            "models_used": sorted(models_used),
             "reason": "Existing bullets were rewritten and relevance-ordered; no new claims requested",
             "rewritten_bullets": len(validated),
             "batches": request_count,
@@ -349,7 +381,10 @@ SOURCE EXPERIENCE BULLETS:
     except Exception as exc:
         return resume, {
             "used": False,
-            "reason": f"LLM fallback ({type(exc).__name__}: {exc}); retained source bullets",
+            "reason": (
+                f"LLM fallback ({type(exc).__name__}: {_llm_error_message(exc)}); "
+                "retained source bullets"
+            ),
             "rewritten_bullets": 0,
         }
 
@@ -468,13 +503,16 @@ EXISTING RESUME ROLES AND BULLETS:
 
         return validated, {
             "used": True,
-            "model": model,
+            "model": getattr(response, "model", None) or model,
             "reason": "JD-based bullets are proposals and require explicit candidate approval",
         }
     except Exception as exc:
         return [], {
             "used": False,
-            "reason": f"Proposal generation failed: {type(exc).__name__}: {exc}",
+            "reason": (
+                f"Proposal generation failed: {type(exc).__name__}: "
+                f"{_llm_error_message(exc)}"
+            ),
             "model": model,
         }
 
