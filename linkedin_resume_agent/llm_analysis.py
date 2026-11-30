@@ -5,6 +5,15 @@ from collections import Counter
 from .matcher import role_description, tokens
 
 
+class GenerationCancelled(Exception):
+    """Raised when the user requests cancellation between LLM requests."""
+
+
+def _raise_if_cancelled(cancellation_event):
+    if cancellation_event is not None and cancellation_event.is_set():
+        raise GenerationCancelled("Resume generation cancelled by user")
+
+
 def _llm_error_message(exc):
     body = getattr(exc, "body", None)
     if isinstance(body, dict):
@@ -35,20 +44,24 @@ def _fallback_models(provider, primary_model):
 
 
 def _create_completion_with_json_retry(
-    client, *, provider, fallback_models=None, **request
+    client, *, provider, fallback_models=None, cancellation_event=None, **request
 ):
     primary_model = request["model"]
     models = [primary_model, *(fallback_models or [])]
     for model_index, model in enumerate(models):
+        _raise_if_cancelled(cancellation_event)
         model_request = {**request, "model": model}
         if model != primary_model and provider == "gemini":
             model_request.pop("reasoning_effort", None)
             model_request.update(_reasoning_options(provider, model))
         for attempt in range(2):
+            _raise_if_cancelled(cancellation_event)
             try:
                 if attempt:
                     model_request["temperature"] = 0
-                return client.chat.completions.create(**model_request)
+                response = client.chat.completions.create(**model_request)
+                _raise_if_cancelled(cancellation_event)
+                return response
             except Exception as exc:
                 status_code = getattr(exc, "status_code", None)
                 if status_code in {429, 500, 502, 503, 504}:
@@ -137,7 +150,7 @@ def _priority_jd_keywords(job, limit=15):
     ]
 
 
-def tailor_summary_with_llm(job, resume):
+def tailor_summary_with_llm(job, resume, cancellation_event=None):
     original = resume.get("basics", {}).get("summary", "")
     evidence_summary = _evidence_selected_summary(job, resume)
     provider, api_key, base_url, model = _llm_settings()
@@ -203,6 +216,7 @@ SKILLS:
             client,
             provider=provider,
             fallback_models=_fallback_models(provider, model),
+            cancellation_event=cancellation_event,
             **completion_options,
         )
         choice = response.choices[0]
@@ -235,6 +249,8 @@ SKILLS:
             raise ValueError("LLM summary introduced a numeric claim not present in the resume")
         return {"summary": candidate, "used": True, "model": getattr(response, "model", None) or model,
                 "reason": "LLM-generated summary; factual review required"}
+    except GenerationCancelled:
+        raise
     except Exception as exc:
         return {
             "summary": evidence_summary,
@@ -247,7 +263,7 @@ SKILLS:
         }
 
 
-def tailor_experience_with_llm(job, resume):
+def tailor_experience_with_llm(job, resume, cancellation_event=None):
     """Rewrite existing experience bullets for the JD without adding new claims."""
     import copy
 
@@ -340,12 +356,15 @@ SOURCE EXPERIENCE BULLETS:
                     client,
                     provider=provider,
                     fallback_models=_fallback_models(provider, model),
+                    cancellation_event=cancellation_event,
                     model=model,
                     messages=[{"role": "user", "content": prompt}],
                     response_format={"type": "json_object"},
                     temperature=0.1,
                     **_reasoning_options(provider, model),
                 )
+            except GenerationCancelled:
+                raise
             except Exception as exc:
                 error_body = getattr(exc, "body", None)
                 if (
@@ -429,6 +448,8 @@ SOURCE EXPERIENCE BULLETS:
             "rewritten_bullets": len(validated),
             "batches": request_count,
         }
+    except GenerationCancelled:
+        raise
     except Exception as exc:
         return resume, {
             "used": False,
@@ -440,7 +461,9 @@ SOURCE EXPERIENCE BULLETS:
         }
 
 
-def generate_jd_bullet_proposals(job, resume, max_proposals=2):
+def generate_jd_bullet_proposals(
+    job, resume, max_proposals=2, cancellation_event=None
+):
     """Generate JD-focused additions under the user's automatic-inclusion authorization."""
     provider, api_key, base_url, model = _llm_settings()
     if not api_key:
@@ -505,6 +528,7 @@ EXISTING RESUME ROLES AND BULLETS:
             client,
             provider=provider,
             fallback_models=_fallback_models(provider, model),
+            cancellation_event=cancellation_event,
             model=model,
             messages=[{"role": "user", "content": prompt}],
             response_format={"type": "json_object"},
@@ -564,6 +588,8 @@ EXISTING RESUME ROLES AND BULLETS:
             "model": getattr(response, "model", None) or model,
             "reason": "JD-based bullets are proposals and require explicit candidate approval",
         }
+    except GenerationCancelled:
+        raise
     except Exception as exc:
         return [], {
             "used": False,

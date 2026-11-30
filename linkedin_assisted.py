@@ -6,6 +6,7 @@ import csv
 import json
 import re
 import sys
+import threading
 import time
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
@@ -737,6 +738,8 @@ def capture_current_job(
     jobs: dict[str, dict],
     on_job_captured=None,
     expected_job_id: str | None = None,
+    cancellation_event=None,
+    generation_active=None,
 ):
     if is_linkedin_challenge(page):
         print("Security check detected. Capture stopped.")
@@ -795,8 +798,21 @@ def capture_current_job(
         print("Location:", data.get("location", ""))
         print("Description characters:", len(data["description"]))
         if on_job_captured:
-            print("\nStarting resume tailoring and PDF generation...")
-            on_job_captured(make_job_record(data))
+            print(
+                "\nStarting resume tailoring and PDF generation. "
+                "Type q and press Enter to cancel this job and keep monitoring."
+            )
+            if cancellation_event is not None:
+                cancellation_event.clear()
+            if generation_active is not None:
+                generation_active.set()
+            try:
+                on_job_captured(make_job_record(data), cancellation_event)
+            finally:
+                if generation_active is not None:
+                    generation_active.clear()
+            if cancellation_event is not None and cancellation_event.is_set():
+                return None
         return make_job_record(data)
     return None
 
@@ -831,6 +847,8 @@ def process_queued_job_selections(
     selected_job_ids: list[str],
     processed_job_ids: set[str],
     on_job_captured=None,
+    cancellation_event=None,
+    generation_active=None,
 ) -> None:
     processed_selection = False
     while selected_job_ids:
@@ -839,12 +857,21 @@ def process_queued_job_selections(
             continue
 
         processed_selection = True
-        result = capture_current_job(
-            page,
-            jobs,
-            on_job_captured=on_job_captured,
-            expected_job_id=job_id,
-        )
+        try:
+            result = capture_current_job(
+                page,
+                jobs,
+                on_job_captured=on_job_captured,
+                expected_job_id=job_id,
+                cancellation_event=cancellation_event,
+                generation_active=generation_active,
+            )
+        except KeyboardInterrupt:
+            print(
+                "\nCurrent job generation cancelled. LinkedIn monitoring is still "
+                "active; select another job to continue."
+            )
+            break
         if result:
             processed_job_ids.add(job_id)
 
@@ -925,6 +952,25 @@ def install_job_click_listener(page, selected_job_ids: list[str]) -> None:
     page.evaluate(listener_script)
 
 
+def _listen_for_generation_cancel(cancellation_event, generation_active):
+    while True:
+        command = sys.stdin.readline()
+        if not command:
+            return
+        if _request_generation_cancel(command, cancellation_event, generation_active):
+            print(
+                "\nCancellation requested. The current request will finish, "
+                "then generation will stop."
+            )
+
+
+def _request_generation_cancel(command, cancellation_event, generation_active):
+    if command.strip().lower() in {"q", "quit", "stop"} and generation_active.is_set():
+        cancellation_event.set()
+        return True
+    return False
+
+
 # ============================================================
 # SEARCH URL HANDLING
 # ============================================================
@@ -967,6 +1013,13 @@ def run_linkedin_assisted(
         selected_job_ids = []
         install_job_click_listener(page, selected_job_ids)
         processed_job_ids = set()
+        cancellation_event = threading.Event()
+        generation_active = threading.Event()
+        threading.Thread(
+            target=_listen_for_generation_cancel,
+            args=(cancellation_event, generation_active),
+            daemon=True,
+        ).start()
 
         try:
             for search_url in search_urls:
@@ -1011,7 +1064,9 @@ def run_linkedin_assisted(
                 last_url_job_id = get_job_id(page.url)
                 print(
                     "\nThe job ID in the URL you supplied will be processed automatically."
-                    "\nFor a general jobs page, choose a job after login; press Ctrl+C to stop."
+                    "\nFor a general jobs page, choose a job after login."
+                    "\nDuring generation, type q and press Enter to cancel that job."
+                    "\nPress Ctrl+C only when you want to exit the monitor."
                 )
                 while True:
                     page.wait_for_timeout(500)
@@ -1026,6 +1081,8 @@ def run_linkedin_assisted(
                         selected_job_ids,
                         processed_job_ids,
                         on_job_captured,
+                        cancellation_event,
+                        generation_active,
                     )
 
         except KeyboardInterrupt:
