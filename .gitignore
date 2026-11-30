@@ -6,6 +6,7 @@ __pycache__/
 data/jobs.csv
 data/jobs.sqlite3
 data/master_resume.json
+data/divya_resume.json
 data/linkedin_jobs.csv
 data/linkedin_jobs.json
 output/*

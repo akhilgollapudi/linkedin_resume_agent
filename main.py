@@ -1,8 +1,10 @@
 import argparse
 import csv
+import hashlib
 from pathlib import Path
 import yaml
 from dotenv import load_dotenv
+from docx import Document
 
 from linkedin_assisted import run_linkedin_assisted
 from linkedin_resume_agent.ingest import read_jobs
@@ -27,6 +29,65 @@ def load_settings():
 def resolve(path):
     p = Path(path)
     return p if p.is_absolute() else ROOT / p
+
+
+def select_resume_profile(settings, profile=None):
+    profiles = settings["resume"].get("profiles", {
+        "akhil": settings["resume"]["master_json"],
+    })
+    if profile is None:
+        profile = "akhil"
+    if profile not in profiles:
+        raise ValueError(f"Unknown resume profile: {profile!r}")
+
+    resume_path = resolve(profiles[profile])
+    if not resume_path.is_file():
+        raise FileNotFoundError(
+            f"Resume profile {profile!r} was not found at {resume_path}. "
+            "Create the private local profile JSON and retry."
+        )
+    settings["resume"]["master_json"] = str(resume_path)
+    print(f"Using {profile.title()} resume profile.")
+    return profile
+
+
+def load_job_description(path):
+    jd_path = Path(path).expanduser().resolve()
+    if not jd_path.is_file():
+        raise FileNotFoundError(f"Job description file not found: {jd_path}")
+    if jd_path.suffix.lower() != ".docx":
+        raise ValueError("Job description must be a .docx file.")
+
+    document = Document(jd_path)
+    paragraphs = [paragraph.text.strip() for paragraph in document.paragraphs]
+    table_rows = [
+        " | ".join(cell.text.strip() for cell in row.cells)
+        for table in document.tables
+        for row in table.rows
+    ]
+    description = "\n".join(
+        line for line in (*paragraphs, *table_rows) if line
+    ).strip()
+    if len(description) < 200:
+        raise ValueError(
+            f"Job description is too short ({len(description)} characters); "
+            "provide a complete JD document."
+        )
+
+    title = " ".join(jd_path.stem.replace("_", " ").replace("-", " ").split())
+    if title.lower().endswith(" jd"):
+        title = title[:-3].strip()
+    title = title or "Tailored Role"
+    job_id = hashlib.sha1(description.encode("utf-8")).hexdigest()[:14]
+    return {
+        "job_id": job_id,
+        "title": title,
+        "company": "Unspecified",
+        "location": "",
+        "url": "",
+        "description": description,
+        "source": "jd_file",
+    }
 
 
 def save_job_csv(job, path):
@@ -54,6 +115,12 @@ def include_preapproved_jd_bullet_proposals(proposals):
         proposal["approved"] = True
         proposal["approval_basis"] = "User authorized automatic inclusion"
     return proposals
+
+
+def resume_pdf_filename(resume, job):
+    candidate_name = resume.get("basics", {}).get("name", "Candidate")
+    candidate = "_".join(part.capitalize() for part in str(candidate_name).split())
+    return f"{candidate}_Resume.pdf"
 
 
 def process_captured_job(settings, job):
@@ -112,7 +179,8 @@ def process_captured_job(settings, job):
     save_json(folder / "match_report.json", report)
 
     try:
-        pages = build_pdf(tailored, folder / "resume.pdf", settings["resume"].get("target_pages", 2))
+        pdf_path = folder / resume_pdf_filename(tailored, job)
+        pages = build_pdf(tailored, pdf_path, settings["resume"].get("target_pages", 2))
     except Exception as exc:
         print(f"PDF generation failed: {type(exc).__name__}: {exc}")
         print("The tailored JSON and match report were retained for review.")
@@ -125,14 +193,14 @@ def process_captured_job(settings, job):
     print("TAILORED RESUME GENERATED")
     print("=" * 68)
     print(f'Role:       {job.get("title")} | {job.get("company")}')
-    print(f'Match:      {match["score"]}% (keyword overlap indicator, not ATS probability)')
+    print(f'JD coverage: {match["score"]}% (distinct keyword coverage; not ATS probability)')
     print(f'LLM:        {"Used: " + str(llm_result.get("model")) if llm_result.get("used") else "Not used; " + llm_result.get("reason", "fallback")}')
-    print(f'PDF:        {folder / "resume.pdf"}')
+    print(f'PDF:        {pdf_path}')
     print(f'JSON:       {folder / "resume.json"}')
     print(f'Report:     {folder / "match_report.json"}')
     print(f'Pages:      {pages}')
     print("Review the PDF before submitting it.")
-    return folder / "resume.pdf"
+    return pdf_path
 
 
 def process_imported_jobs(settings, force=False):
@@ -182,10 +250,27 @@ def main():
     settings = load_settings()
     parser = argparse.ArgumentParser(description="LinkedIn assisted job-to-tailored-resume workflow")
     parser.add_argument("--url", help="Optional LinkedIn search or job URL to open")
+    parser.add_argument(
+        "--jd",
+        help="Optional .docx job description; generate a tailored resume without opening LinkedIn",
+    )
+    parser.add_argument(
+        "--profile",
+        choices=("akhil", "divya"),
+        default="akhil",
+        help="Resume profile to use (default: akhil)",
+    )
     parser.add_argument("--force", action="store_true", help="Reserved for reprocessing imported jobs")
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("process-csv", help="Select and process one complete job from data/jobs.csv")
     args = parser.parse_args()
+
+    select_resume_profile(settings, args.profile)
+
+    if args.jd:
+        job = load_job_description(args.jd)
+        process_captured_job(settings, job)
+        return
 
     if args.command == "process-csv":
         process_imported_jobs(settings, force=args.force)

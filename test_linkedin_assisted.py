@@ -1,13 +1,85 @@
 
 from linkedin_assisted import make_job_record
-from linkedin_resume_agent.pdf_generator import markup
+from linkedin_resume_agent.pdf_generator import (
+    _format_date_range,
+    build_pdf,
+    markup,
+)
 from unittest.mock import patch
 import builtins
 import json
+import tempfile
+from pathlib import Path
 from types import SimpleNamespace
 import linkedin_assisted
-from main import include_preapproved_jd_bullet_proposals
+from main import (
+    include_preapproved_jd_bullet_proposals,
+    load_job_description,
+    resume_pdf_filename,
+    select_resume_profile,
+)
 from linkedin_resume_agent.llm_analysis import generate_jd_bullet_proposals
+from linkedin_resume_agent.matcher import score_job, tokens
+from pypdf import PdfReader
+from docx import Document
+
+profile_settings = {
+    "resume": {
+        "master_json": "data/master_resume.example.json",
+        "profiles": {
+            "akhil": "data/master_resume.example.json",
+            "divya": "data/master_resume.example.json",
+        },
+    }
+}
+with patch("builtins.input", side_effect=AssertionError("unexpected profile prompt")):
+    selected_profile = select_resume_profile(profile_settings)
+assert selected_profile == "akhil"
+assert profile_settings["resume"]["master_json"].endswith(
+    "data/master_resume.example.json"
+)
+assert select_resume_profile(profile_settings, "divya") == "divya"
+print("Resume profile selection test passed; Akhil is the non-interactive default and Divya remains selectable.")
+
+with tempfile.TemporaryDirectory() as temp_dir:
+    jd_path = Path(temp_dir) / "Agentic-AI-Engineer-JD.docx"
+    document = Document()
+    document.add_paragraph("Agentic AI Engineer")
+    document.add_paragraph(
+        "Design and deliver production-grade agentic AI applications. "
+        "Build LLM workflows, retrieval-augmented generation systems, "
+        "evaluation pipelines, and secure cloud deployments. Collaborate "
+        "with product and engineering teams to define architecture, improve "
+        "reliability, monitor quality, and deliver solutions for customers. "
+        "Lead technical reviews and communicate design tradeoffs."
+    )
+    document.add_table(rows=1, cols=1).cell(0, 0).text = (
+        "Required skills: Python, cloud platforms, LLM orchestration, "
+        "observability, testing, and production operations."
+    )
+    document.save(jd_path)
+    loaded_jd = load_job_description(jd_path)
+assert loaded_jd["title"] == "Agentic AI Engineer"
+assert loaded_jd["company"] == "Unspecified"
+assert loaded_jd["source"] == "jd_file"
+assert "Required skills:" in loaded_jd["description"]
+assert len(loaded_jd["description"]) >= 200
+print("DOCX JD test passed; paragraphs and table content are extracted into a standalone tailoring job.")
+
+assert {"ai", "ml", "qa", "ci"}.issubset(set(tokens("AI ML QA CI")))
+coverage = score_job(
+    {"basics": {"summary": "AI ML engineer"}, "work": [], "skills": []},
+    {"description": "AI ML QA CI platform engineer engineer"},
+)
+assert coverage["score_type"] == "unique_jd_keyword_coverage"
+assert {"ai", "ml"}.issubset(set(coverage["matched_terms"]))
+assert {"qa", "ci"}.issubset(set(coverage["missing_terms"]))
+assert "not an ATS score or hiring probability" in coverage["reason"]
+assert resume_pdf_filename(
+    {"basics": {"name": "Akhil Gollapudi"}},
+    {"title": "Agentic AI Engineer"},
+) == "Akhil_Gollapudi_Resume.pdf"
+print("JD scoring and filename tests passed; technical acronyms count and filenames use the recruiter-friendly default.")
 
 sample = {
     "title": "Forward Deployed AI Engineer",
@@ -34,6 +106,35 @@ assert "cross-functional multi-agent end-to-end" in markup(
     "cross‑functional multi‑agent end‑to‑end"
 )
 print("PDF glyph regression test passed; Unicode hyphens are normalized to supported glyphs.")
+
+assert _format_date_range("", "") == ""
+assert _format_date_range("2020-03", "") == "Mar 2020 - Present"
+assert _format_date_range("", "2023-08") == "Aug 2023"
+assert _format_date_range("2020-03", "2023-08") == "Mar 2020 - Aug 2023"
+undated_resume = {
+    "basics": {"name": "Test Candidate", "summary": "Test summary."},
+    "work": [{
+        "company": "Example Co",
+        "position": "Undated Role",
+        "project": "Undated Project",
+        "startDate": "",
+        "endDate": "",
+        "highlights": ["Delivered a verified project outcome."],
+    }],
+    "skills": [],
+    "education": [],
+    "awards": [],
+}
+with tempfile.TemporaryDirectory() as temp_dir:
+    pdf_path = Path(temp_dir) / "undated-resume.pdf"
+    build_pdf(undated_resume, pdf_path, target_pages=1)
+    undated_text = "\n".join(
+        page.extract_text() or "" for page in PdfReader(str(pdf_path)).pages
+    )
+assert "Undated Role" in undated_text
+assert "Undated Project" in undated_text
+assert "Present - Present" not in undated_text
+print("Undated resume PDF test passed; role/project dates are omitted when not supplied.")
 
 selected_ids = []
 
@@ -168,19 +269,21 @@ print("Selected-job regression test passed; clicked job IDs trigger automatic pr
 from linkedin_resume_agent.matcher import analyze_job_alignment, tailor_resume
 from linkedin_resume_agent.llm_analysis import (
     _llm_settings,
+    _priority_jd_keywords,
+    _reasoning_options,
     tailor_experience_with_llm,
     tailor_summary_with_llm,
 )
 with patch.dict(
     "os.environ",
-    {"OPENROUTER_API_KEY": "test-key"},
+    {"GEMINI_API_KEY": "test-key"},
     clear=True,
 ):
     assert _llm_settings() == (
-        "openrouter",
+        "gemini",
         "test-key",
-        "https://openrouter.ai/api/v1",
-        "openrouter/free",
+        "https://generativelanguage.googleapis.com/v1beta/openai/",
+        "gemini-3.5-flash-lite",
     )
 with patch.dict(
     "os.environ",
@@ -197,7 +300,34 @@ with patch.dict(
         "https://api.groq.com/openai/v1",
         "openai/gpt-oss-20b",
     )
-print("LLM provider selection test passed; OpenRouter free routing is default and Groq remains opt-in.")
+print("LLM provider selection test passed; direct Gemini is default and Groq remains opt-in.")
+with patch.dict(
+    "os.environ",
+    {"LLM_PROVIDER": "gemini", "GEMINI_API_KEY": "test-key"},
+    clear=True,
+):
+    assert _llm_settings() == (
+        "gemini",
+        "test-key",
+        "https://generativelanguage.googleapis.com/v1beta/openai/",
+        "gemini-3.5-flash-lite",
+    )
+    assert _reasoning_options("gemini", "gemini-3.5-flash-lite") == {
+        "reasoning_effort": "low"
+    }
+with patch.dict(
+    "os.environ",
+    {
+        "LLM_PROVIDER": "gemini",
+        "GEMINI_API_KEY": "test-key",
+        "GEMINI_MODEL": "gemini-3.6-flash",
+    },
+    clear=True,
+):
+    assert _llm_settings()[3] == "gemini-3.6-flash"
+print("Gemini provider test passed; Google API key, model override, endpoint, and low reasoning are configured.")
+
+
 resume = {"basics": {"label": "Existing headline"}, "work": [], "skills": []}
 targeted = tailor_resume(
     resume,
@@ -293,13 +423,24 @@ assert rewritten["work"][0]["highlights"] == [
 ]
 assert rewrite_meta["used"] is True
 assert FakeOpenAI.client_options["max_retries"] == 0
+assert FakeOpenAI.client_options["timeout"] == 90
 assert FakeOpenAI.request_options["reasoning_effort"] == "low"
+experience_prompt = FakeOpenAI.request_options["messages"][0]["content"]
+assert "PRIORITY JD KEYWORDS" in experience_prompt
+assert "platform" in experience_prompt.lower()
 assert experience_resume["work"][0]["highlights"][0].startswith("Designed")
 print("LLM experience test passed; existing bullets can be automatically rephrased/reordered without mutating master data.")
+
+priority_keywords = _priority_jd_keywords({
+    "description": "Build agentic AI platforms; build agentic AI systems."
+})
+assert priority_keywords[:2] == ["agentic", "ai"]
+print("Priority keyword test passed; repeated JD terms are surfaced for evidence-aware prompt use.")
 
 
 class MultiBatchOpenAI:
     call_count = 0
+    last_prompt = ""
 
     def __init__(self, **_kwargs):
         self.chat = SimpleNamespace(
@@ -309,6 +450,7 @@ class MultiBatchOpenAI:
     def create_completion(self, **params):
         type(self).call_count += 1
         prompt = params["messages"][0]["content"]
+        type(self).last_prompt = prompt
         batch = json.loads(prompt.rsplit("SOURCE EXPERIENCE BULLETS:\n", 1)[1])
         content = json.dumps({
             "bullets": [
@@ -328,14 +470,18 @@ multi_batch_resume = {
         "highlights": [f"Implemented platform capability {index}." for index in range(12)],
     }]
 }
+long_jd = "Core platform engineering requirements. " * 500 + "COMPLETE_JD_TAIL_MARKER"
 MultiBatchOpenAI.call_count = 0
 with patch.dict("os.environ", {"LLM_PROVIDER": "groq", "GROQ_API_KEY": "test-key"}, clear=False):
     with patch("openai.OpenAI", MultiBatchOpenAI):
         batched_resume, batch_meta = tailor_experience_with_llm(
-            {"title": "Principal Platform Engineer", "description": "Build platforms."},
+            {"title": "Principal Platform Engineer", "description": long_jd},
             multi_batch_resume,
         )
 assert MultiBatchOpenAI.call_count == 3
+assert "COMPLETE_JD_TAIL_MARKER" in MultiBatchOpenAI.last_prompt
+assert "3-5 highest-priority responsibilities" in MultiBatchOpenAI.last_prompt
+assert "connection is explicit in the first clause" in MultiBatchOpenAI.last_prompt
 assert batched_resume["work"][0]["highlights"] == multi_batch_resume["work"][0]["highlights"]
 assert batch_meta["used"] is True
 assert batch_meta["rewritten_bullets"] == 12
@@ -349,14 +495,16 @@ class JsonValidationBatchError(Exception):
 
 class RetrySummaryOpenAI:
     call_count = 0
+    last_prompt = ""
 
     def __init__(self, **_kwargs):
         self.chat = SimpleNamespace(
             completions=SimpleNamespace(create=self.create_completion)
         )
 
-    def create_completion(self, **_params):
+    def create_completion(self, **params):
         type(self).call_count += 1
+        type(self).last_prompt = params["messages"][0]["content"]
         if type(self).call_count == 1:
             raise JsonValidationBatchError("Groq rejected generated JSON")
         return SimpleNamespace(choices=[SimpleNamespace(
@@ -383,6 +531,8 @@ with patch.dict("os.environ", {"LLM_PROVIDER": "groq", "GROQ_API_KEY": "test-key
         )
 assert RetrySummaryOpenAI.call_count == 2
 assert summary_result["used"] is True
+assert "Make the role fit obvious to a recruiter in the first sentence" in RetrySummaryOpenAI.last_prompt
+assert "3-5 most important responsibilities" in RetrySummaryOpenAI.last_prompt
 print("LLM JSON retry test passed; transient Groq JSON validation errors are retried once.")
 
 
@@ -496,12 +646,18 @@ class ProposalCompletion:
 
 
 class ProposalOpenAI:
+    last_prompt = ""
+
     def __init__(self, **_kwargs):
         self.chat = SimpleNamespace(
             completions=SimpleNamespace(
-                create=lambda **_params: ProposalCompletion()
+                create=self.create_completion
             )
         )
+
+    def create_completion(self, **params):
+        type(self).last_prompt = params["messages"][0]["content"]
+        return ProposalCompletion()
 
 
 with patch.dict("os.environ", {"LLM_PROVIDER": "groq", "GROQ_API_KEY": "test-key"}, clear=False):
@@ -517,6 +673,8 @@ assert len(proposals) == 1
 assert proposals[0]["status"] == "ai_generated_user_preapproved"
 assert proposals[0]["approved"] is False
 assert proposal_meta["used"] is True
+assert "Select proposals that close the clearest gaps" in ProposalOpenAI.last_prompt
+assert "responsibility explicitly and connect it to the supplied evidence" in ProposalOpenAI.last_prompt
 approved = include_preapproved_jd_bullet_proposals(proposals)
 assert approved == proposals
 assert proposals[0]["approved"] is True

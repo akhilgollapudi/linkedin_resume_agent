@@ -15,6 +15,27 @@ ACC = colors.HexColor('#174EA6')
 RULE = colors.HexColor('#DADCE0')
 
 
+def _format_date(value):
+    if not value:
+        return ''
+    try:
+        year, month = value.split('-')
+        return ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug',
+                'Sep', 'Oct', 'Nov', 'Dec'][int(month) - 1] + ' ' + year
+    except (ValueError, IndexError):
+        return value
+
+
+def _format_date_range(start, end):
+    formatted_start = _format_date(start)
+    formatted_end = _format_date(end)
+    if formatted_start and formatted_end:
+        return f'{formatted_start} - {formatted_end}'
+    if formatted_start:
+        return f'{formatted_start} - Present'
+    return formatted_end
+
+
 def markup(text):
     """Escape untrusted text while retaining intentional <b> tags from the master JSON."""
     text = str(text or '').translate(str.maketrans({
@@ -82,21 +103,20 @@ def build_pdf(data, output_path, target_pages=2):
             group.append(work[i]); i += 1
         dates = [x.get('startDate') for x in group if x.get('startDate')]
         ends = [x.get('endDate') for x in group]
-        def fmt(value):
-            if not value: return 'Present'
-            try:
-                y, m = value.split('-')
-                return ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][int(m)-1] + ' ' + y
-            except Exception:
-                return value
-        start = fmt(min(dates)) if dates else ''
-        end = 'Present' if any(not x for x in ends) else (fmt(max(ends)) if ends else '')
-        story += [Paragraph(markup(company), styles['company']), Paragraph(markup(f'{position}  |  {start} - {end}'), styles['role'])]
+        start = min(dates) if dates else ''
+        end = '' if any(not value for value in ends) else (max(ends) if ends else '')
+        date_range = _format_date_range(start, end)
+        role_text = f'{position}  |  {date_range}' if date_range else position
+        story += [Paragraph(markup(company), styles['company']), Paragraph(markup(role_text), styles['role'])]
         for project in group:
             p_name = project.get('project') or ''
-            p_dates = f"{fmt(project.get('startDate'))} - {fmt(project.get('endDate'))}"
+            p_dates = _format_date_range(
+                project.get('startDate', ''),
+                project.get('endDate', ''),
+            )
             if p_name:
-                story.append(Paragraph(markup(f'{p_name}  |  {p_dates}'), styles['project']))
+                project_text = f'{p_name}  |  {p_dates}' if p_dates else p_name
+                story.append(Paragraph(markup(project_text), styles['project']))
             for bullet in project.get('highlights', []):
                 story.append(Paragraph('• ' + markup(bullet), styles['bullet']))
 

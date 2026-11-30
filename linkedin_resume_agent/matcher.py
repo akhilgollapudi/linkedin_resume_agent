@@ -2,12 +2,16 @@ import re
 from collections import Counter
 from .utils import plain_text
 
-STOP = set("the and for with from that this will your you our are was were have has had into about their they them its role team work working ability strong excellent experience years required preferred including across using use build built design develop deliver responsible responsibilities qualifications skills knowledge a an to of in on as is be or by at we it".split())
+STOP = set("the and for with from that this will your you our are was were have has had into about their they them its role team work working ability strong excellent experience years required preferred including across using use build built design develop deliver responsible responsibilities qualifications skills knowledge a an to of in on as is be or by at we it what how can not other one act make when over end".split())
+SHORT_TECH_TERMS = {"ai", "ml", "qa", "ui", "ci", "it", "ux", "db", "os"}
 
 
 def tokens(text):
     words = re.findall(r"[a-zA-Z][a-zA-Z0-9+#./-]{1,}", plain_text(text).lower())
-    return [w for w in words if w not in STOP and len(w) > 2]
+    return [
+        word for word in words
+        if word not in STOP and (len(word) > 2 or word in SHORT_TECH_TERMS)
+    ]
 
 
 def resume_corpus(resume):
@@ -24,16 +28,20 @@ def score_job(resume, job):
     jd_tokens = Counter(tokens(jd))
     corpus_tokens = set(tokens(resume_corpus(resume)))
     if not jd_tokens:
-        return {"score": 0, "matched_terms": [], "missing_terms": [], "reason": "No job description text supplied."}
+        return {
+            "score": 0,
+            "matched_terms": [],
+            "missing_terms": [],
+            "score_type": "unique_jd_keyword_coverage",
+            "reason": "No job description text supplied.",
+        }
     ranked = [t for t, _ in jd_tokens.most_common(80)]
     matched = [t for t in ranked if t in corpus_tokens]
     missing = [t for t in ranked if t not in corpus_tokens]
-    # Weighted by term frequency, capped to keep the metric interpretable.
-    total = sum(jd_tokens[t] for t in ranked)
-    hit = sum(jd_tokens[t] for t in matched)
-    score = round(100 * hit / max(total, 1))
+    score = round(100 * len(matched) / len(ranked))
     return {"score": score, "matched_terms": matched[:35], "missing_terms": missing[:25],
-            "reason": "Heuristic JD vocabulary overlap; not an ATS score or hiring probability."}
+            "score_type": "unique_jd_keyword_coverage",
+            "reason": "Coverage of distinct high-frequency JD terms found in the resume; not an ATS score or hiring probability."}
 
 
 def role_description(job):
