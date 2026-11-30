@@ -18,21 +18,51 @@ def _llm_error_message(exc):
     return str(exc)
 
 
-def _create_completion_with_json_retry(client, **request):
-    for attempt in range(2):
-        try:
-            if attempt:
-                request["temperature"] = 0
-            return client.chat.completions.create(**request)
-        except Exception as exc:
-            body = getattr(exc, "body", None)
-            if (
-                attempt == 0
-                and isinstance(body, dict)
-                and body.get("code") == "json_validate_failed"
-            ):
-                continue
-            raise
+def _fallback_models(provider, primary_model):
+    if provider != "gemini":
+        return []
+    configured_models = os.getenv("GEMINI_FALLBACK_MODELS")
+    models = (
+        configured_models.split(",")
+        if configured_models
+        else ["gemini-3.6-flash", "gemini-3.1-flash-lite"]
+    )
+    return list(dict.fromkeys(
+        model.strip()
+        for model in models
+        if model.strip() and model.strip() != primary_model
+    ))
+
+
+def _create_completion_with_json_retry(
+    client, *, provider, fallback_models=None, **request
+):
+    primary_model = request["model"]
+    models = [primary_model, *(fallback_models or [])]
+    for model_index, model in enumerate(models):
+        model_request = {**request, "model": model}
+        if model != primary_model and provider == "gemini":
+            model_request.pop("reasoning_effort", None)
+            model_request.update(_reasoning_options(provider, model))
+        for attempt in range(2):
+            try:
+                if attempt:
+                    model_request["temperature"] = 0
+                return client.chat.completions.create(**model_request)
+            except Exception as exc:
+                status_code = getattr(exc, "status_code", None)
+                if status_code in {429, 500, 502, 503, 504}:
+                    if model_index < len(models) - 1:
+                        break
+                    raise
+                body = getattr(exc, "body", None)
+                if (
+                    attempt == 0
+                    and isinstance(body, dict)
+                    and body.get("code") == "json_validate_failed"
+                ):
+                    continue
+                raise
 
 
 def _llm_settings():
@@ -71,7 +101,7 @@ def _reasoning_options(provider, model):
                 "openai/gpt-oss-120b",
             }:
                 return {"reasoning_effort": "low"}
-            if provider == "gemini":
+            if provider == "gemini" and model != "gemini-3.1-flash-lite":
                 return {"reasoning_effort": "low"}
             return {}
 
@@ -171,6 +201,8 @@ SKILLS:
         }
         response = _create_completion_with_json_retry(
             client,
+            provider=provider,
+            fallback_models=_fallback_models(provider, model),
             **completion_options,
         )
         choice = response.choices[0]
@@ -306,6 +338,8 @@ SOURCE EXPERIENCE BULLETS:
                 request_count += 1
                 response = _create_completion_with_json_retry(
                     client,
+                    provider=provider,
+                    fallback_models=_fallback_models(provider, model),
                     model=model,
                     messages=[{"role": "user", "content": prompt}],
                     response_format={"type": "json_object"},
@@ -385,7 +419,11 @@ SOURCE EXPERIENCE BULLETS:
             work_item["highlights"] = ordered_highlights[index]
         return tailored, {
             "used": True,
-            "model": next(iter(models_used)) if len(models_used) == 1 else model,
+            "model": (
+                next(iter(models_used))
+                if len(models_used) == 1
+                else ", ".join(sorted(models_used))
+            ),
             "models_used": sorted(models_used),
             "reason": "Existing bullets were rewritten and relevance-ordered; no new claims requested",
             "rewritten_bullets": len(validated),
@@ -465,6 +503,8 @@ EXISTING RESUME ROLES AND BULLETS:
 '''
         response = _create_completion_with_json_retry(
             client,
+            provider=provider,
+            fallback_models=_fallback_models(provider, model),
             model=model,
             messages=[{"role": "user", "content": prompt}],
             response_format={"type": "json_object"},
