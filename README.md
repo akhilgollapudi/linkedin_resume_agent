@@ -14,7 +14,7 @@ cp data/master_resume.example.json data/master_resume.json
 python main.py
 ```
 
-Replace the placeholder contents of `data/master_resume.json` with your own resume. `.env`, `data/master_resume.json`, and locally captured LinkedIn job history are ignored by Git; do not commit credentials or personal resume data.
+Replace the placeholder contents of `data/master_resume.json` with Akhil's resume. The Divya profile is stored locally as `data/divya_resume.json`; that file is generated from her supplied PDF and is intentionally ignored by Git. At startup, choose Akhil or Divya. You can also choose explicitly with `python main.py --profile akhil`, `python main.py --profile divya`, or `python main.py --profile divya process-csv`. `.env`, both private resume files, and locally captured LinkedIn job history are ignored by Git; do not commit credentials or personal resume data.
 
 1. A persistent local Chromium profile opens at LinkedIn Jobs.
 2. Sign in manually if needed. The script does not collect your password.

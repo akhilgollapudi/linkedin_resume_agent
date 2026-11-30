@@ -26,6 +26,9 @@ profile:
     - 0-1 years
 resume:
   master_json: "data/master_resume.json"
+  profiles:
+    akhil: "data/master_resume.json"
+    divya: "data/divya_resume.json"
   output_dir: "output"
   target_pages: 2
   min_font_size: 9.8

@@ -29,6 +29,31 @@ def resolve(path):
     return p if p.is_absolute() else ROOT / p
 
 
+def select_resume_profile(settings, profile=None):
+    profiles = settings["resume"].get("profiles", {
+        "akhil": settings["resume"]["master_json"],
+    })
+    if profile is None:
+        print("\nChoose the resume profile to use:")
+        print("1. Akhil")
+        print("2. Divya")
+        selection = input("Select profile [1]: ").strip().lower()
+        profile = {"": "akhil", "1": "akhil", "akhil": "akhil",
+                   "2": "divya", "divya": "divya"}.get(selection)
+    if profile not in profiles:
+        raise ValueError(f"Unknown resume profile: {profile!r}")
+
+    resume_path = resolve(profiles[profile])
+    if not resume_path.is_file():
+        raise FileNotFoundError(
+            f"Resume profile {profile!r} was not found at {resume_path}. "
+            "Create the private local profile JSON and retry."
+        )
+    settings["resume"]["master_json"] = str(resume_path)
+    print(f"Using {profile.title()} resume profile.")
+    return profile
+
+
 def save_job_csv(job, path):
     fields = ["job_id", "title", "company", "location", "url", "description", "posted_date", "source"]
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -182,10 +207,17 @@ def main():
     settings = load_settings()
     parser = argparse.ArgumentParser(description="LinkedIn assisted job-to-tailored-resume workflow")
     parser.add_argument("--url", help="Optional LinkedIn search or job URL to open")
+    parser.add_argument(
+        "--profile",
+        choices=("akhil", "divya"),
+        help="Resume profile to use; prompts for a choice when omitted",
+    )
     parser.add_argument("--force", action="store_true", help="Reserved for reprocessing imported jobs")
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("process-csv", help="Select and process one complete job from data/jobs.csv")
     args = parser.parse_args()
+
+    select_resume_profile(settings, args.profile)
 
     if args.command == "process-csv":
         process_imported_jobs(settings, force=args.force)

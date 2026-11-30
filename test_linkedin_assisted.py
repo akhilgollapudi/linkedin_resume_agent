@@ -6,8 +6,26 @@ import builtins
 import json
 from types import SimpleNamespace
 import linkedin_assisted
-from main import include_preapproved_jd_bullet_proposals
+from main import include_preapproved_jd_bullet_proposals, select_resume_profile
 from linkedin_resume_agent.llm_analysis import generate_jd_bullet_proposals
+
+profile_settings = {
+    "resume": {
+        "master_json": "data/master_resume.example.json",
+        "profiles": {
+            "akhil": "data/master_resume.example.json",
+            "divya": "data/master_resume.example.json",
+        },
+    }
+}
+with patch("builtins.input", return_value="2"):
+    selected_profile = select_resume_profile(profile_settings)
+assert selected_profile == "divya"
+assert profile_settings["resume"]["master_json"].endswith(
+    "data/master_resume.example.json"
+)
+assert select_resume_profile(profile_settings, "akhil") == "akhil"
+print("Resume profile selection test passed; prompt and --profile selection choose the expected profile.")
 
 sample = {
     "title": "Forward Deployed AI Engineer",
