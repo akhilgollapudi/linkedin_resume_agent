@@ -268,6 +268,8 @@ print("Selected-job regression test passed; clicked job IDs trigger automatic pr
 
 from linkedin_resume_agent.matcher import analyze_job_alignment, tailor_resume
 from linkedin_resume_agent.llm_analysis import (
+    _create_completion_with_json_retry,
+    _fallback_models,
     _llm_settings,
     _priority_jd_keywords,
     _reasoning_options,
@@ -326,6 +328,83 @@ with patch.dict(
 ):
     assert _llm_settings()[3] == "gemini-3.6-flash"
 print("Gemini provider test passed; Google API key, model override, endpoint, and low reasoning are configured.")
+
+
+class TransientModelError(Exception):
+    def __init__(self, status_code):
+        super().__init__(f"provider returned {status_code}")
+        self.status_code = status_code
+
+
+class GeminiFailoverClient:
+    def __init__(self, failed_models):
+        self.failed_models = failed_models
+        self.requests = []
+
+    def create_completion(self, **params):
+        self.requests.append(params)
+        if params["model"] in self.failed_models:
+            raise TransientModelError(self.failed_models[params["model"]])
+        return SimpleNamespace(model=params["model"])
+
+
+def make_gemini_failover_client(failed_models):
+    client = GeminiFailoverClient(failed_models)
+    client.chat = SimpleNamespace(
+        completions=SimpleNamespace(create=client.create_completion)
+    )
+    return client
+
+
+with patch.dict(
+    "os.environ",
+    {"GEMINI_FALLBACK_MODELS": "gemini-3.6-flash,gemini-3.1-flash-lite"},
+    clear=False,
+):
+    fallback_models = _fallback_models("gemini", "gemini-3.5-flash-lite")
+assert fallback_models == ["gemini-3.6-flash", "gemini-3.1-flash-lite"]
+failover_client = make_gemini_failover_client({
+    "gemini-3.5-flash-lite": 429,
+    "gemini-3.6-flash": 503,
+})
+failover_result = _create_completion_with_json_retry(
+    failover_client,
+    provider="gemini",
+    fallback_models=fallback_models,
+    model="gemini-3.5-flash-lite",
+    messages=[],
+    temperature=0.1,
+    reasoning_effort="low",
+)
+assert failover_result.model == "gemini-3.1-flash-lite"
+assert [item["model"] for item in failover_client.requests] == [
+    "gemini-3.5-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3.1-flash-lite",
+]
+assert failover_client.requests[-1].get("reasoning_effort") is None
+print("Gemini rate-limit failover test passed; transient errors move to the next model.")
+
+exhausted_client = make_gemini_failover_client({
+    "gemini-3.5-flash-lite": 429,
+    "gemini-3.6-flash": 429,
+    "gemini-3.1-flash-lite": 429,
+})
+try:
+    _create_completion_with_json_retry(
+        exhausted_client,
+        provider="gemini",
+        fallback_models=fallback_models,
+        model="gemini-3.5-flash-lite",
+        messages=[],
+        temperature=0.1,
+    )
+except TransientModelError as exc:
+    assert exc.status_code == 429
+else:
+    raise AssertionError("Expected the final provider rate-limit error to be raised")
+assert len(exhausted_client.requests) == 3
+print("Gemini failover exhaustion test passed; the final provider error is surfaced.")
 
 
 resume = {"basics": {"label": "Existing headline"}, "work": [], "skills": []}
