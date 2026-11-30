@@ -8,6 +8,7 @@ from linkedin_resume_agent.pdf_generator import (
 from unittest.mock import patch
 import builtins
 import json
+import threading
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -199,7 +200,7 @@ captured_ids = []
 with patch.object(
     linkedin_assisted,
     "capture_current_job",
-    side_effect=lambda _page, _jobs, on_job_captured, expected_job_id: (
+    side_effect=lambda _page, _jobs, on_job_captured, expected_job_id, **_kwargs: (
         captured_ids.append(expected_job_id) or {"job_id": expected_job_id}
     ),
 ):
@@ -213,6 +214,40 @@ assert captured_ids == ["301", "302"]
 assert already_processed == {"301", "302"}
 assert queued_jobs == []
 print("Sequential selection test passed; the watcher processes the next job after the previous one finishes.")
+
+queued_after_cancel = ["401", "402"]
+processed_before_cancel = set()
+with patch.object(
+    linkedin_assisted,
+    "capture_current_job",
+    side_effect=[None, {"job_id": "402"}],
+):
+    linkedin_assisted.process_queued_job_selections(
+        object(),
+        {},
+        queued_after_cancel,
+        processed_before_cancel,
+    )
+    assert queued_after_cancel == []
+assert queued_after_cancel == []
+assert processed_before_cancel == {"402"}
+print("Generation cancellation test passed; the cancelled job is skipped and queued selections continue.")
+
+cancel_event = threading.Event()
+generation_active = threading.Event()
+assert not linkedin_assisted._request_generation_cancel(
+    "q",
+    cancel_event,
+    generation_active,
+)
+generation_active.set()
+assert linkedin_assisted._request_generation_cancel(
+    "q",
+    cancel_event,
+    generation_active,
+)
+assert cancel_event.is_set()
+print("Dedicated cancel-command test passed; q is accepted only during generation.")
 
 
 class FakePage:
@@ -258,7 +293,7 @@ with patch.object(linkedin_assisted, "is_linkedin_challenge", return_value=False
                     result = linkedin_assisted.capture_current_job(
                         FakePage(),
                         {},
-                        on_job_captured=lambda job: processed.append(job["job_id"]),
+                        on_job_captured=lambda job, _cancel: processed.append(job["job_id"]),
                         expected_job_id="202",
                     )
 
@@ -268,6 +303,7 @@ print("Selected-job regression test passed; clicked job IDs trigger automatic pr
 
 from linkedin_resume_agent.matcher import analyze_job_alignment, tailor_resume
 from linkedin_resume_agent.llm_analysis import (
+    GenerationCancelled,
     _create_completion_with_json_retry,
     _fallback_models,
     _llm_settings,
@@ -384,6 +420,25 @@ assert [item["model"] for item in failover_client.requests] == [
 ]
 assert failover_client.requests[-1].get("reasoning_effort") is None
 print("Gemini rate-limit failover test passed; transient errors move to the next model.")
+
+cancelled_request_client = make_gemini_failover_client({})
+cancelled_request_event = threading.Event()
+cancelled_request_event.set()
+try:
+    _create_completion_with_json_retry(
+        cancelled_request_client,
+        provider="gemini",
+        model="gemini-3.5-flash-lite",
+        cancellation_event=cancelled_request_event,
+        messages=[],
+        temperature=0.1,
+    )
+except GenerationCancelled:
+    pass
+else:
+    raise AssertionError("Expected a pre-request cancellation")
+assert cancelled_request_client.requests == []
+print("In-flight generation cancellation test passed; no new model call starts after q.")
 
 exhausted_client = make_gemini_failover_client({
     "gemini-3.5-flash-lite": 429,

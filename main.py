@@ -11,6 +11,7 @@ from linkedin_resume_agent.ingest import read_jobs
 from linkedin_resume_agent.matcher import analyze_job_alignment, score_job, tailor_resume
 from linkedin_resume_agent.pdf_generator import build_pdf
 from linkedin_resume_agent.llm_analysis import (
+    GenerationCancelled,
     tailor_experience_with_llm,
     generate_jd_bullet_proposals,
     tailor_summary_with_llm,
@@ -123,18 +124,37 @@ def resume_pdf_filename(resume, job):
     return f"{candidate}_Resume.pdf"
 
 
-def process_captured_job(settings, job):
+def process_captured_job(settings, job, cancellation_event=None):
     """Process the job selected by the user in LinkedIn and generate its PDF."""
+    def check_cancelled():
+        if cancellation_event is not None and cancellation_event.is_set():
+            raise GenerationCancelled("Resume generation cancelled by user")
+
     if len((job.get("description") or "").strip()) < 200:
         print("STOPPED: full job description was not captured; no resume generated.")
         return None
 
+    check_cancelled()
     resume = load_json(resolve(settings["resume"]["master_json"]))
     job["job_id"] = stable_job_id(job)
     match = score_job(resume, job)
     jd_alignment = analyze_job_alignment(job, resume)
-    resume_for_tailoring, experience_result = tailor_experience_with_llm(job, resume)
-    proposals, proposal_result = generate_jd_bullet_proposals(job, resume)
+    check_cancelled()
+    try:
+        resume_for_tailoring, experience_result = tailor_experience_with_llm(
+            job, resume, cancellation_event=cancellation_event
+        )
+        check_cancelled()
+        proposals, proposal_result = generate_jd_bullet_proposals(
+            job, resume, cancellation_event=cancellation_event
+        )
+        check_cancelled()
+    except GenerationCancelled:
+        print(
+            "\nResume generation cancelled. Select another LinkedIn job; "
+            "monitoring remains active."
+        )
+        return None
     included_proposals = include_preapproved_jd_bullet_proposals(proposals)
     for proposal in included_proposals:
         resume_for_tailoring["work"][proposal["role_index"]].setdefault(
@@ -144,10 +164,31 @@ def process_captured_job(settings, job):
 
     # Explicitly selected jobs are processed regardless of heuristic score.
     tailored = tailor_resume(resume_for_tailoring, job, match)
-    llm_result = tailor_summary_with_llm(job, resume_for_tailoring)
+    try:
+        llm_result = tailor_summary_with_llm(
+            job,
+            resume_for_tailoring,
+            cancellation_event=cancellation_event,
+        )
+        check_cancelled()
+    except GenerationCancelled:
+        print(
+            "\nResume generation cancelled. Select another LinkedIn job; "
+            "monitoring remains active."
+        )
+        return None
     tailored.setdefault("basics", {})["summary"] = llm_result["summary"]
     match = score_job(tailored, job)
     tailored["targeting"]["match_score"] = match["score"]
+
+    try:
+        check_cancelled()
+    except GenerationCancelled:
+        print(
+            "\nResume generation cancelled. Select another LinkedIn job; "
+            "monitoring remains active."
+        )
+        return None
 
     output_root = resolve(settings["resume"]["output_dir"])
     folder = output_root / f'{slug(job.get("company"))}_{slug(job.get("title"))}_{slug(job["job_id"], 20)}'
@@ -282,10 +323,15 @@ def main():
     print("Sign in manually if required. A job ID in --url is processed automatically.")
     print("On a general jobs page, select a job after login; it starts processing automatically.")
     print("After each job finishes, the browser stays open and waits for another selection.")
-    print("Press Ctrl+C to stop.")
+    print("During generation, type q and press Enter to cancel that job.")
+    print("Press Ctrl+C only when you want to exit the monitor.")
     run_linkedin_assisted(
         search_urls=urls,
-        on_job_captured=lambda job: process_captured_job(settings, job)
+        on_job_captured=lambda job, cancellation_event: process_captured_job(
+            settings,
+            job,
+            cancellation_event,
+        )
     )
 
 
