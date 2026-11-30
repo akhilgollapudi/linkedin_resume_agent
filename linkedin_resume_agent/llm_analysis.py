@@ -1,6 +1,7 @@
 import json
 import os
 import re
+from collections import Counter
 from .matcher import role_description, tokens
 
 
@@ -99,6 +100,13 @@ def _evidence_selected_summary(job, resume):
     return " ".join(selected) if selected else resume.get("basics", {}).get("summary", "")
 
 
+def _priority_jd_keywords(job, limit=15):
+    return [
+        term
+        for term, _ in Counter(tokens(role_description(job))).most_common(limit)
+    ]
+
+
 def tailor_summary_with_llm(job, resume):
     original = resume.get("basics", {}).get("summary", "")
     evidence_summary = _evidence_selected_summary(job, resume)
@@ -116,6 +124,7 @@ def tailor_summary_with_llm(job, resume):
             "project": x.get("project", ""), "highlights": x.get("highlights", [])
         } for x in resume.get("work", [])]
         skills = {g.get("name", ""): g.get("keywords", []) for g in resume.get("skills", [])}
+        priority_keywords = _priority_jd_keywords(job)
         prompt = f'''
 You are an evidence-bound resume editor tailoring a senior engineering resume
 for one specific role. Write only the resume summary, not the full resume.
@@ -124,33 +133,29 @@ OUTPUT REQUIREMENTS:
 - Return one plain-text paragraph only, with no JSON wrapper.
 - Write 60-75 words and no more than 750 characters.
 - Use standard, ATS-readable language; no heading, bullets, markdown, or keyword list.
-- Prioritize the target role's core responsibilities and required qualifications,
-  not generic seniority claims or repeated keywords.
-- Translate directly relevant and transferable experience into the job
-  description's terminology when the source facts support that connection.
-- Prefer exact JD wording for supported skills and responsibilities, including
-  standard acronyms such as AI, ML, and RAG; expand acronyms naturally when useful.
-- Prioritize repeated core requirements when the resume evidence supports them,
-  rather than spending limited space on generic claims.
+- Read the complete JD and identify the 3-5 most important responsibilities,
+  required qualifications, and named technologies for this specific role.
+- Lead with the candidate's strongest directly relevant experience, then connect
+  it to those responsibilities using the JD's own terminology where accurate.
+- Name concrete, relevant technologies and methods instead of relying on broad
+  claims such as "AI leader" or "innovative engineer."
+- Prefer essential qualifications and responsibility matches over terms that
+  are merely frequent in the JD. Use the priority keyword list as a hint only.
+- Make the role fit obvious to a recruiter in the first sentence; avoid generic
+  content that does not support a clear JD requirement.
 - Preserve the strongest role-relevant skills and keywords already stated in the
   master summary and evidence; do not discard supported context just to rephrase.
-- Include relevant skills and experience naturally; do not stuff keywords.
+- Include relevant skills and experience naturally, without keyword lists.
 
 FACTUAL REQUIREMENTS:
-- Use only facts explicitly present in the master summary, experience, or skills.
-- You may frame an existing achievement using a JD responsibility's terminology
-  only when the evidence describes that same work; distinguish transferable
-  evidence from direct ownership.
-- Never infer or claim a technology, responsibility, seniority, achievement,
-  employer, title, certification, date, duration, team size, or outcome.
-- Exclude job requirements that the resume evidence does not support. Do not
-  imply that a keyword in the job description is a candidate qualification.
-- Keep all numeric claims exactly supported by the resume evidence.
+- Keep every numeric claim exactly supported by the existing resume.
 
 JOB TITLE: {job.get("title", "")}
 COMPANY: {job.get("company", "")}
+PRIORITY JD KEYWORDS (frequency-ranked hints; assess their actual role importance):
+{", ".join(priority_keywords)}
 JOB DESCRIPTION:
-{job.get("description", "")[:16000]}
+{role_description(job)}
 MASTER SUMMARY:
 {original}
 RESUME EXPERIENCE EVIDENCE:
@@ -260,6 +265,7 @@ def tailor_experience_with_llm(job, resume):
 
         def rewrite_batch(batch):
             nonlocal request_count
+            priority_keywords = _priority_jd_keywords(job)
             batch_ids = {item["source_id"] for item in batch}
             batch_evidence = [
                 item for item in evidence if item["source_id"] in batch_ids
@@ -270,22 +276,29 @@ target role and its responsibilities.
 Return valid JSON only with exactly one key "bullets", an array of objects
 with "source_id" and "text".
 
+Read the complete JD first. Identify its 3-5 highest-priority responsibilities,
+required qualifications, and named technical skills. For every supplied
+source bullet, find the closest matching responsibility or qualification and
+rewrite it so that the connection is explicit in the first clause. Reuse the
+JD's key nouns and action verbs when they accurately describe the source work;
+name the relevant technology or method instead of substituting vague wording.
+Prioritize demonstrated matches to essential requirements over frequent but
+incidental JD terms. Order the strongest role matches first, then include
+transferable supporting experience.
+
 Return exactly one item for every supplied source_id in this batch, with no
-duplicates. Order these bullets by relevance to the job, preserving each
-source_id so the application can keep every bullet under its original
-role/project. Rewrite bullets to foreground the specific responsibilities and
-qualifications from the JD that the source facts substantiate. Reuse exact JD
-keywords and standard acronyms only when the supplied source bullet supports
-them. Prefer precise role-specific language over generic wording, and use
-transferable experience when it is genuinely supported by the source. Preserve each bullet's factual
-meaning, scope, technologies, ownership, dates, and outcomes. Never claim that
-the candidate performed a responsibility solely because it appears in the JD.
-Do not invent missing details. Preserve numeric claims exactly.
+duplicates. Copy each source_id exactly as supplied; do not change, infer, or
+create IDs. Preserve the source bullet's meaning, scope, technologies,
+ownership, dates, and outcomes. Do not add a JD responsibility as past
+experience unless the source bullet supports it. Preserve numeric claims
+exactly.
 
 JOB TITLE: {job.get("title", "")}
 COMPANY: {job.get("company", "")}
+PRIORITY JD KEYWORDS (frequency-ranked hints; assess their actual role importance):
+{", ".join(priority_keywords)}
 JOB DESCRIPTION:
-{job.get("description", "")[:16000]}
+{role_description(job)}
 SOURCE EXPERIENCE BULLETS:
 {json.dumps(batch_evidence, ensure_ascii=False)}
 '''
@@ -418,9 +431,10 @@ def generate_jd_bullet_proposals(job, resume, max_proposals=2):
 
     try:
         client = _llm_client(api_key, base_url)
+        priority_keywords = _priority_jd_keywords(job)
         prompt = f'''
-You are drafting JD-focused resume bullet additions under the user's explicit
-standing authorization to include generated responsibilities automatically.
+You are drafting concise, evidence-grounded resume bullet additions under the
+user's authorization to include generated responsibilities automatically.
 
 Return valid JSON only with exactly one key "proposals", an array of at most
 {max_proposals} objects. Each object must have:
@@ -428,20 +442,24 @@ Return valid JSON only with exactly one key "proposals", an array of at most
 - "responsibility": a short responsibility from the job description
 - "bullet": a concise, role-specific proposed resume bullet
 
-Draft concise, credible bullets that align this candidate with the job's core
-role and responsibilities, including responsibilities that are not explicit
-in the current bullets. Use the role/project context to attach each generated
-bullet to the most plausible existing role. Do not invent employers, titles,
-dates, technologies, certifications, metrics, team sizes, or quantified
-outcomes. Avoid numeric claims unless the exact number occurs in that role's
-supplied bullets. Do not duplicate existing bullets. These generated bullets
-will be included automatically based on the user's authorization; label them
-as AI-generated in the output report.
+Read the complete JD and identify its most important responsibilities and
+required qualifications. Select proposals that close the clearest gaps between
+those priorities and the supplied role/project evidence. State the relevant JD
+responsibility explicitly and connect it to the supplied evidence using the
+JD's terminology where accurate. Prefer specific responsibilities over
+generic bullets or frequent keywords. Do not present JD text alone as
+candidate experience; each proposal must be grounded in its selected role's
+context. If the context does not support the connection, omit the proposal.
+Attach each proposal to the most plausible supplied role. Do not invent
+metrics, team sizes, or quantified outcomes; numeric claims must occur in that
+role's source bullets. Do not duplicate existing bullets.
 
 JOB TITLE: {job.get("title", "")}
 COMPANY: {job.get("company", "")}
+PRIORITY JD KEYWORDS (frequency-ranked hints; assess their actual role importance):
+{", ".join(priority_keywords)}
 JOB DESCRIPTION:
-{job.get("description", "")[:16000]}
+{role_description(job)}
 EXISTING RESUME ROLES AND BULLETS:
 {json.dumps(work_context, ensure_ascii=False)[:20000]}
 '''

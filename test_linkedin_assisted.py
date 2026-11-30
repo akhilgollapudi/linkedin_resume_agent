@@ -269,6 +269,7 @@ print("Selected-job regression test passed; clicked job IDs trigger automatic pr
 from linkedin_resume_agent.matcher import analyze_job_alignment, tailor_resume
 from linkedin_resume_agent.llm_analysis import (
     _llm_settings,
+    _priority_jd_keywords,
     _reasoning_options,
     tailor_experience_with_llm,
     tailor_summary_with_llm,
@@ -424,12 +425,22 @@ assert rewrite_meta["used"] is True
 assert FakeOpenAI.client_options["max_retries"] == 0
 assert FakeOpenAI.client_options["timeout"] == 90
 assert FakeOpenAI.request_options["reasoning_effort"] == "low"
+experience_prompt = FakeOpenAI.request_options["messages"][0]["content"]
+assert "PRIORITY JD KEYWORDS" in experience_prompt
+assert "platform" in experience_prompt.lower()
 assert experience_resume["work"][0]["highlights"][0].startswith("Designed")
 print("LLM experience test passed; existing bullets can be automatically rephrased/reordered without mutating master data.")
+
+priority_keywords = _priority_jd_keywords({
+    "description": "Build agentic AI platforms; build agentic AI systems."
+})
+assert priority_keywords[:2] == ["agentic", "ai"]
+print("Priority keyword test passed; repeated JD terms are surfaced for evidence-aware prompt use.")
 
 
 class MultiBatchOpenAI:
     call_count = 0
+    last_prompt = ""
 
     def __init__(self, **_kwargs):
         self.chat = SimpleNamespace(
@@ -439,6 +450,7 @@ class MultiBatchOpenAI:
     def create_completion(self, **params):
         type(self).call_count += 1
         prompt = params["messages"][0]["content"]
+        type(self).last_prompt = prompt
         batch = json.loads(prompt.rsplit("SOURCE EXPERIENCE BULLETS:\n", 1)[1])
         content = json.dumps({
             "bullets": [
@@ -458,14 +470,18 @@ multi_batch_resume = {
         "highlights": [f"Implemented platform capability {index}." for index in range(12)],
     }]
 }
+long_jd = "Core platform engineering requirements. " * 500 + "COMPLETE_JD_TAIL_MARKER"
 MultiBatchOpenAI.call_count = 0
 with patch.dict("os.environ", {"LLM_PROVIDER": "groq", "GROQ_API_KEY": "test-key"}, clear=False):
     with patch("openai.OpenAI", MultiBatchOpenAI):
         batched_resume, batch_meta = tailor_experience_with_llm(
-            {"title": "Principal Platform Engineer", "description": "Build platforms."},
+            {"title": "Principal Platform Engineer", "description": long_jd},
             multi_batch_resume,
         )
 assert MultiBatchOpenAI.call_count == 3
+assert "COMPLETE_JD_TAIL_MARKER" in MultiBatchOpenAI.last_prompt
+assert "3-5 highest-priority responsibilities" in MultiBatchOpenAI.last_prompt
+assert "connection is explicit in the first clause" in MultiBatchOpenAI.last_prompt
 assert batched_resume["work"][0]["highlights"] == multi_batch_resume["work"][0]["highlights"]
 assert batch_meta["used"] is True
 assert batch_meta["rewritten_bullets"] == 12
@@ -479,14 +495,16 @@ class JsonValidationBatchError(Exception):
 
 class RetrySummaryOpenAI:
     call_count = 0
+    last_prompt = ""
 
     def __init__(self, **_kwargs):
         self.chat = SimpleNamespace(
             completions=SimpleNamespace(create=self.create_completion)
         )
 
-    def create_completion(self, **_params):
+    def create_completion(self, **params):
         type(self).call_count += 1
+        type(self).last_prompt = params["messages"][0]["content"]
         if type(self).call_count == 1:
             raise JsonValidationBatchError("Groq rejected generated JSON")
         return SimpleNamespace(choices=[SimpleNamespace(
@@ -513,6 +531,8 @@ with patch.dict("os.environ", {"LLM_PROVIDER": "groq", "GROQ_API_KEY": "test-key
         )
 assert RetrySummaryOpenAI.call_count == 2
 assert summary_result["used"] is True
+assert "Make the role fit obvious to a recruiter in the first sentence" in RetrySummaryOpenAI.last_prompt
+assert "3-5 most important responsibilities" in RetrySummaryOpenAI.last_prompt
 print("LLM JSON retry test passed; transient Groq JSON validation errors are retried once.")
 
 
@@ -626,12 +646,18 @@ class ProposalCompletion:
 
 
 class ProposalOpenAI:
+    last_prompt = ""
+
     def __init__(self, **_kwargs):
         self.chat = SimpleNamespace(
             completions=SimpleNamespace(
-                create=lambda **_params: ProposalCompletion()
+                create=self.create_completion
             )
         )
+
+    def create_completion(self, **params):
+        type(self).last_prompt = params["messages"][0]["content"]
+        return ProposalCompletion()
 
 
 with patch.dict("os.environ", {"LLM_PROVIDER": "groq", "GROQ_API_KEY": "test-key"}, clear=False):
@@ -647,6 +673,8 @@ assert len(proposals) == 1
 assert proposals[0]["status"] == "ai_generated_user_preapproved"
 assert proposals[0]["approved"] is False
 assert proposal_meta["used"] is True
+assert "Select proposals that close the clearest gaps" in ProposalOpenAI.last_prompt
+assert "responsibility explicitly and connect it to the supplied evidence" in ProposalOpenAI.last_prompt
 approved = include_preapproved_jd_bullet_proposals(proposals)
 assert approved == proposals
 assert proposals[0]["approved"] is True
